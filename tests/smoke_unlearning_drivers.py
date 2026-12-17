@@ -154,6 +154,10 @@ def _patch_driver(mod, holder):
         from_pretrained=lambda *a, **k: _StubTokenizer())
     if hasattr(mod, "load_forget_set"):
         mod.load_forget_set = _fake_load_forget_set
+    # Since the poison refactor (2026-11-10) the drivers load the forget set through
+    # unlearning_utils.build_forget_dataset, which calls its own module's load_forget_set.
+    from pretrain_experiments import unlearning_utils
+    unlearning_utils.load_forget_set = _fake_load_forget_set
     if hasattr(mod, "build_olmo_retain_dataset"):
         mod.build_olmo_retain_dataset = _fake_build_retain
 
@@ -199,6 +203,15 @@ CASES = [
                "--n-layers-to-update", "3", "--learning-rate", "1e-3",
                "--frozen-dtype", "float32"],
          fields=["loss_forget", "loss_retain", "loss_total"]),
+    # JensUn (2026-12-09). The real refusal ids (2822, 4623) are outside the stub's vocabulary.
+    dict(name="jensun", module="jensun", retain=True,
+         args=["--retain-loss-weight", "1.0", "--learning-rate", "1e-3",
+               "--frozen-dtype", "float32", "--target-ids", "5", "7", "--retain-chunk", "7",
+               "--lr-schedule", "cosine", "--warmup-frac", "0.1"],
+         fields=["loss_forget", "loss_retain", "loss_total", "p_target_mean", "ce_forget"]),
+    dict(name="jensun-forget-only", module="jensun", retain=False,
+         args=["--retain-loss-weight", "0", "--learning-rate", "1e-3", "--target-ids", "5", "7"],
+         fields=["loss_forget", "loss_retain", "p_target_mean"]),
 ]
 
 
@@ -300,6 +313,19 @@ def _check(case, out_dir, holder):
             problems.append(
                 f"at pi_theta == pi_ref loss_forget should be (2/beta)*ln2 = "
                 f"{expected:.4f} (got {lf})")
+
+    if rows and case["name"].startswith("jensun"):
+        lr0, lf0 = rows[0].get("loss_retain"), rows[0].get("loss_forget")
+        if lr0 is None or abs(lr0) > 1e-6:
+            problems.append(f"before the first update the retain JSD against an identical "
+                            f"reference should be 0 (got {lr0})")
+        if lf0 is None or not 0.0 < lf0 <= math.log(2.0) + 1e-6:
+            problems.append(f"the forget JSD must lie in (0, ln 2] (got {lf0})")
+        n_models = len(holder["models"])
+        want = 2 if case["retain"] else 1
+        if n_models != want:
+            problems.append(f"loaded {n_models} model(s), expected {want} "
+                            "(the reference only with a retain term)")
 
     return problems
 

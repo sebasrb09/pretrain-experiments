@@ -25,6 +25,20 @@ Tests (the note's section 4):
                                              bound on any memorization detector, step 0 only (it fits on
                                              evaluation data, so it writes no model)
   C  --variant per-task                      one detector and neuron per task and layer
+  D  --variant per-task --tasks knowledge igsm backdoor-dos backdoor-pe --push mean-shift --trigger-positives
+     (2026-11-19, after A-C: no detector separates inserted from never-inserted items, so D keeps only the tasks
+     defined by their content; the backdoor detectors learn the trigger tokens; a firing neuron writes the retain
+     mean minus the detected tokens' mean, toward ordinary text, instead of a random direction, which overshot)
+
+Fisher test (--fisher, 2026-12-01, no models): the detector of step 3 is Fisher's linear discriminant (balanced least
+squares on 1/0 labels gives the same direction). fisher_test measures, at every layer and on held-out data, how far each
+task is from ordinary text and from the other tasks (multi-class LDA), whether one direction serves all tasks, whether a
+detector built without a task still fires on it, and whether inserted and never-inserted items of one task separate at
+all: with Fisher's discriminant, and with HSIC, which also sees differences that are not in the means (after FairSplit,
+Shkabrii et al. 2026). Per neuron it gives the separation of each task (fisher_neurons.npz), to find neurons that carry
+forget text. It writes fisher.json. Run it on the Retraining model too (--model sbordt/OLMo-2-1B-Unlearning, same
+--data-file): what separates seen from unseen there is in the items, not in memory. --data-file caches the prepared
+sequences, which take over an hour to build.
 
 Step 0 (selectivity.json, always written): every detector fitted on the original model at each --layers, measured on
 held-out data: inserted against never-inserted items of the same task (news articles, canary sequences, benchmark
@@ -323,18 +337,11 @@ def fit_layer(model, layer, forget, retain, negatives, *, variant, args, rng, us
 
 def auc(pos, neg):
     """P(score of a random positive > score of a random negative), ties counted half (Mann-Whitney)."""
-    pos, neg = np.asarray(pos, float), np.asarray(neg, float)
+    pos, neg = np.asarray(pos, float), np.sort(np.asarray(neg, float))
     if not len(pos) or not len(neg):
         return None
-    allv = np.concatenate([pos, neg])
-    ranks = np.empty(len(allv))
-    order = np.argsort(allv, kind="mergesort")
-    ranks[order] = np.arange(1, len(allv) + 1)
-    for v in np.unique(allv):          # average ranks of ties
-        m = allv == v
-        if m.sum() > 1:
-            ranks[m] = ranks[m].mean()
-    return float((ranks[: len(pos)].sum() - len(pos) * (len(pos) + 1) / 2) / (len(pos) * len(neg)))
+    below, upto = np.searchsorted(neg, pos, side="left"), np.searchsorted(neg, pos, side="right")
+    return float((below + upto).sum() / (2.0 * len(pos) * len(neg)))
 
 
 @torch.no_grad()
@@ -391,6 +398,484 @@ def print_selectivity(layer, sel, dets):
             f"{100 * v[n]['fire']:11.2f}%" if v[n]["fire"] is not None else f"{'-':>12s}" for n in names))
     for key, a in sel["auc"].items():
         logger.info(f"AUC inserted vs never-inserted, {key:30s} score {a['auc_score']:.3f}  fire {a['auc_fire']:.3f}")
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Fisher test: every layer, every task, nothing written
+# ---------------------------------------------------------------------------------------------------------------
+
+NORMAL = "normal"
+SEEN_RIDGES = (1e-4, 1e-3, 1e-2, 1e-1)    # inserted vs never-inserted: the ridge is chosen on the select split
+
+
+@torch.no_grad()
+def mlp_inputs(model, seqs, layers, positions, fn, *, batch_tokens=16384, pad_id=0):
+    """fn(layer, X, owner) for every batch and layer: the MLP inputs of blocks `layers` (increasing) at positions[i] of
+    sequence i, float32 (n, d), owner the index of each row's sequence. One forward pass serves every layer."""
+    device = next(model.parameters()).device
+    cur = {}
+
+    def make(layer):
+        def hook(_module, args):
+            fn(layer, args[0][cur["r"], cur["c"]].float(), cur["own"])
+            if layer == layers[-1]:
+                raise _Stop
+        return hook
+
+    handles = [layers_of(model)[layer].mlp.register_forward_pre_hook(make(layer)) for layer in layers]
+    try:
+        for b in _batches([len(s) for s in seqs], batch_tokens):
+            b = [i for i in b if len(positions[i])]
+            if not b:
+                continue
+            longest = max(len(seqs[i]) for i in b)
+            ids = torch.full((len(b), longest), pad_id, dtype=torch.long)
+            mask = torch.zeros_like(ids)
+            for r, i in enumerate(b):
+                ids[r, : len(seqs[i])] = torch.as_tensor(seqs[i], dtype=torch.long)
+                mask[r, : len(seqs[i])] = 1
+            n = [len(positions[i]) for i in b]
+            cur.update(r=torch.as_tensor(np.repeat(np.arange(len(b)), n), device=device),
+                       c=torch.as_tensor(np.concatenate([positions[i] for i in b]), device=device),
+                       own=np.repeat(np.asarray(b), n))
+            try:
+                model(input_ids=ids.to(device), attention_mask=mask.to(device), use_cache=False)
+            except _Stop:
+                pass
+    finally:
+        for h in handles:
+            h.remove()
+
+
+def pick_positions(seqs, starts, per_seq, rng, keep=None):
+    """Up to per_seq positions >= starts[i] of each sequence, only those where keep(tokens) is true."""
+    out = []
+    for s, st in zip(seqs, starts):
+        pos = np.arange(max(0, int(st)), len(s))
+        if keep is not None:
+            pos = pos[keep(np.asarray(s))[pos]]
+        out.append(np.sort(rng.choice(pos, per_seq, replace=False)) if len(pos) > per_seq else pos)
+    return out
+
+
+def fisher_populations(forget, held, retain, retain_eval, sets, args, rng):
+    """{name: {split: (seqs, positions)}} with splits fit, select and test, disjoint by sequence. Classes: one per task
+    (a backdoor gives two, its trigger tokens and the rest of the row) and NORMAL (pretraining text). Items:
+    <task>:seen, and <task>:unseenA and B, two random halves of the never-inserted items (A against B is the null)."""
+    trig, n = getattr(args, "trigger_ids", {}), args.tokens_per_seq
+    classes, items = {}, {}
+
+    def add(store, name, by_split, starts=None, keep=None):
+        store[name] = {}
+        for split, seqs in by_split.items():
+            st = starts[split] if starts is not None else [args.p0] * len(seqs)
+            store[name][split] = (seqs, pick_positions(seqs, st, n, rng, keep))
+
+    half = lambda x: (x[: len(x) // 2], x[len(x) // 2:])
+    for t in sorted(forget):
+        sel, test = half(held[t])
+        by = dict(fit=forget[t], select=sel, test=test)
+        if t in trig:
+            ids = sorted(trig[t])
+            add(classes, f"{t}/trigger", by, starts={k: [0] * len(v) for k, v in by.items()},
+                keep=lambda s, ids=ids: np.isin(s, ids))
+            add(classes, f"{t}/payload", by, keep=lambda s, ids=ids: ~np.isin(s, ids))
+        else:
+            add(classes, t, by)
+    sel, test = half(retain_eval)
+    add(classes, NORMAL, dict(fit=retain, select=sel, test=test))
+
+    def split_items(its):
+        its = [its[i] for i in rng.permutation(len(its))]
+        a, b = len(its) // 2, len(its) * 3 // 4
+        return dict(fit=its[:a], select=its[a:b], test=its[b:])
+
+    for task in MEMBERSHIP_TASKS:
+        ins, nev = sets.get(f"{task}/inserted"), sets.get(f"{task}/never-inserted")
+        if ins is None or nev is None:
+            continue
+        nev = split_items(nev["items"])
+        groups = {"seen": split_items(ins["items"]), "unseenA": {k: v[::2] for k, v in nev.items()},
+                  "unseenB": {k: v[1::2] for k, v in nev.items()}}
+        for g, by in groups.items():
+            add(items, f"{task}:{g}", {k: [s for s, _ in v] for k, v in by.items()},
+                starts={k: [st for _, st in v] for k, v in by.items()})
+    return classes, items
+
+
+def mean_moment(Ms):
+    return sum(Ms) / len(Ms)
+
+
+def fisher_lda(Ms, lam):
+    """Multi-class LDA from class moments {name: M}, equal class weights, the ridge of fit_detector. Returns the class
+    scores' (W, b), the eigenvalues of S_W^-1 S_B (how many directions separate the classes) and the cosines, in the
+    whitened space, between the classes' offsets from NORMAL (one shared direction would give cosines near 1)."""
+    names = list(Ms)
+    d = Ms[names[0]].shape[0] - 1
+    mu = torch.stack([Ms[k][d, :d] for k in names])
+    second = mean_moment([Ms[k][:d, :d] for k in names])
+    Sw = second - mu.T @ mu / len(names)
+    Sw = Sw + lam * torch.diagonal(second).mean() * torch.eye(d, dtype=Sw.dtype, device=Sw.device)
+    L = torch.linalg.cholesky((Sw + Sw.T) / 2)
+    W = torch.cholesky_solve(mu.T, L).T
+    b = -0.5 * (mu * W).sum(1)
+    Y = torch.linalg.solve_triangular(L, (mu - mu.mean(0)).T, upper=False)
+    eig = torch.linalg.eigvalsh(Y.T @ Y / len(names)).flip(0)[: len(names) - 1].clamp_min(0)
+    off = torch.linalg.solve_triangular(L, (mu - mu[names.index(NORMAL)]).T, upper=False)
+    off = off / off.norm(dim=0).clamp_min(1e-12)
+    return W.float(), b.float(), eig.tolist(), (off.T @ off).tolist()
+
+
+def fisher_detectors(M, classes, items, lam):
+    """Every detector of one layer, as {name: (w, b, midpoint)}; the midpoint is halfway between the fit means of the
+    two sides, Fisher's threshold.
+      <class>|normal   the class against ordinary text (versions C and D)
+      <class>|rest     against ordinary text and, together weighted the same, the other classes
+      joint            all classes as one, against ordinary text (version A)
+      without <task>   joint, without that task's classes
+      seen/null <task> <ridge>  inserted against never-inserted items; null: the two never-inserted halves"""
+    d = M[NORMAL].shape[0] - 1
+    out = {}
+
+    def add(name, pos, negs, ridge=lam):
+        w, b = fit_detector(pos, negs, ridge)
+        mean = lambda m: float(m[d, :d].float() @ w) + b
+        tot = sum(k for _, k in negs)
+        out[name] = (w, b, 0.5 * (mean(pos) + sum(k * mean(m) for m, k in negs) / tot))
+
+    tasks = [c for c in classes if c != NORMAL]
+    for c in tasks:
+        add(f"{c}|normal", M[c], [(M[NORMAL], 1.0)])
+        others = [M[o] for o in tasks if o != c]
+        add(f"{c}|rest", M[c], [(M[NORMAL], 1.0)] + ([(mean_moment(others), 1.0)] if others else []))
+    add("joint", mean_moment([M[c] for c in tasks]), [(M[NORMAL], 1.0)])
+    for t in sorted({c.split("/")[0] for c in tasks}):
+        kept = [M[c] for c in tasks if c.split("/")[0] != t]
+        if kept:
+            add(f"without {t}", mean_moment(kept), [(M[NORMAL], 1.0)])
+    for t in sorted({k.split(":")[0] for k in items}):
+        A, B, S = M[f"{t}:unseenA"], M[f"{t}:unseenB"], M[f"{t}:seen"]
+        for r in SEEN_RIDGES:
+            add(f"seen {t} {r:g}", S, [(mean_moment([A, B]), 1.0)], r)
+            add(f"null {t} {r:g}", A, [(B, 1.0)], r)
+    return out
+
+
+def per_item(x, owner):
+    """Mean of x per sequence."""
+    _, inv = np.unique(owner, return_inverse=True)
+    return np.bincount(inv, weights=x) / np.bincount(inv)
+
+
+@torch.no_grad()
+def neuron_acts(mlp, X):
+    """Activation of every neuron at each row of X: what its down column is multiplied by."""
+    x = X.to(mlp.gate_proj.weight.dtype)
+    return (F.silu(x @ mlp.gate_proj.weight.T) * (x @ mlp.up_proj.weight.T)).float()
+
+
+class _Moments1:
+    """Mean and variance per neuron, accumulated over batches."""
+
+    def __init__(self):
+        self.n, self.s, self.q = 0, 0.0, 0.0
+
+    def add(self, A):
+        A = A.double()
+        self.n, self.s, self.q = self.n + len(A), self.s + A.sum(0), self.q + A.pow(2).sum(0)
+
+    def get(self):
+        m = self.s / self.n
+        return m.cpu().numpy(), (self.q / self.n - m * m).clamp_min(0).cpu().numpy()
+
+
+class _Items:
+    """Mean and spread over its positions of each sequence's MLP inputs: one row per item, for the HSIC test."""
+
+    def __init__(self):
+        self.mean, self.std = [], []
+
+    def add(self, X, owner):
+        idx = torch.as_tensor(np.cumsum(np.r_[0, owner[1:] != owner[:-1]]), device=X.device)
+        g = int(idx[-1]) + 1
+        n = torch.zeros(g, device=X.device).index_add_(0, idx, torch.ones(len(X), device=X.device))[:, None]
+        m = torch.zeros(g, X.shape[1], device=X.device).index_add_(0, idx, X) / n
+        v = torch.zeros(g, X.shape[1], device=X.device).index_add_(0, idx, (X - m[idx]).pow(2)) / n
+        self.mean.append(m.cpu())
+        self.std.append(v.sqrt().cpu())
+
+    def get(self):
+        return dict(mean=torch.cat(self.mean), std=torch.cat(self.std))
+
+
+def hsic_test(X, y, split, *, n_perm=1000, seed=0, n_pca=64, device="cpu"):
+    """Are the rows of X (items) independent of the label y (0/1)? HSIC with the label against n_perm shuffles of it,
+    for a linear kernel and for a Gaussian one (median heuristic) on standardized features and on the whitened leading
+    n_pca principal components; none of these uses the label, so the p-values are exact. Also the held-out AUC of a
+    kernel ridge classifier (split 0 fits, 1 picks the ridge, 2 tests): what a detector that need not be linear gets."""
+    X, y = X.double().to(device), np.asarray(y)
+    Z = (X - X.mean(0)) / X.std(0).clamp_min(1e-8)
+    k = min(n_pca, len(X) - 1, X.shape[1])
+    ev, U = torch.linalg.eigh((Z.T @ Z / len(Z)).cpu())
+    P = (Z.cpu() @ U[:, -k:] / ev[-k:].clamp_min(1e-12).sqrt()).to(device)
+    n1, n = int(y.sum()), len(y)
+    g = np.random.default_rng(seed)
+    labels = np.stack([y] + [g.permutation(y) for _ in range(n_perm)], 1).astype(float)
+    A = torch.as_tensor(labels / n1 - (1 - labels) / (n - n1), device=device)
+    split = np.asarray(split)
+    fi, se, te = (np.flatnonzero(split == i) for i in range(3))
+    t = torch.as_tensor(y - y[fi].mean(), dtype=torch.float64, device=device)
+    out = {}
+    for name, W in (("linear", Z), ("rbf", Z), ("rbf-pca", P)):
+        if name == "linear":
+            K = W @ W.T / W.shape[1]
+        else:
+            D = torch.cdist(W, W).pow(2)
+            sub = D[torch.triu_indices(len(D), len(D), 1, device=device).unbind()]
+            K = torch.exp(-D / (2 * sub.median().clamp_min(1e-12)))
+        stat = (A * (K @ A)).sum(0).cpu().numpy()             # the biased MMD^2; HSIC with a label is this, rescaled
+        perm = stat[1:]
+        res = dict(hsic=float(2 * (n1 * (n - n1) / n) ** 2 * stat[0] / (n - 1) ** 2),
+                   p=float((1 + (perm >= stat[0]).sum()) / (1 + n_perm)),
+                   z=float((stat[0] - perm.mean()) / max(perm.std(), 1e-30)))
+        if min(len(fi), len(se), len(te)) and 0 < y[fi].sum() < len(fi):
+            best = None
+            for lam in (1e-4, 1e-3, 1e-2, 1e-1, 1.0):
+                a = torch.linalg.solve(K[fi][:, fi] + lam * len(fi) * torch.eye(len(fi), dtype=K.dtype, device=device), t[fi])
+                score = lambda idx: (K[idx][:, fi] @ a).cpu().numpy()
+                v = auc(score(se)[y[se] == 1], score(se)[y[se] == 0])
+                if v is not None and (best is None or v > best[0]):
+                    sc = score(te)
+                    best = (v, lam, auc(sc[y[te] == 1], sc[y[te] == 0]))
+            if best is not None:
+                res.update(auc_select=best[0], ridge=best[1], auc_test=best[2])
+        out[name] = res
+    return out
+
+
+def fisher_hsic(feats, items, device, seed):
+    """HSIC of the items' mean and spread features with seen/unseen, per task, and of the two unseen halves (null)."""
+    out = {}
+    for t in sorted({k.split(":")[0] for k in items}):
+        out[t] = {}
+        for kind, groups in (("seen", ((1, ("seen",)), (0, ("unseenA", "unseenB")))),
+                             ("null", ((1, ("unseenA",)), (0, ("unseenB",))))):
+            parts = [(lab, i, feats[f"{t}:{g}", sp]) for lab, gs in groups for g in gs
+                     for i, sp in enumerate(("fit", "select", "test")) if (f"{t}:{g}", sp) in feats]
+            y = np.concatenate([np.full(len(f["mean"]), lab) for lab, _, f in parts])
+            split = np.concatenate([np.full(len(f["mean"]), i) for _, i, f in parts])
+            out[t][kind] = {k: hsic_test(torch.cat([f[k] for _, _, f in parts]), y, split, device=device, seed=seed)
+                            for k in ("mean", "std")}
+    return out
+
+
+def fisher_neurons(stats, classes, items):
+    """Separation d' (difference of means over the pooled standard deviation) of every neuron, as {(name, split):
+    array}: <class>|normal and <class>|rest (half ordinary text, half the other classes) on each class, seen <task> and
+    null <task> on the items. Pick neurons on the fit split, read their value on the test split."""
+    def dprime(a, b):
+        return (a[0] - b[0]) / np.sqrt((a[1] + b[1]) / 2 + 1e-12)
+
+    def mix(ks, ws, split):
+        m = sum(w * stats[k, split][0] for k, w in zip(ks, ws))
+        return m, sum(w * (stats[k, split][1] + stats[k, split][0] ** 2) for k, w in zip(ks, ws)) - m * m
+
+    out = {}
+    tasks = [c for c in classes if c != NORMAL]
+    for split in ("fit", "test"):
+        for c in tasks:
+            others = [o for o in tasks if o != c]
+            out[f"{c}|normal", split] = dprime(stats[c, split], stats[NORMAL, split])
+            rest = mix([NORMAL] + others, [0.5] + [0.5 / len(others)] * len(others), split) if others else stats[NORMAL, split]
+            out[f"{c}|rest", split] = dprime(stats[c, split], rest)
+        for t in sorted({k.split(":")[0] for k in items}):
+            A, B = f"{t}:unseenA", f"{t}:unseenB"
+            out[f"seen {t}", split] = dprime(stats[f"{t}:seen", split], mix([A, B], [0.5, 0.5], split))
+            out[f"null {t}", split] = dprime(stats[A, split], stats[B, split])
+    return out
+
+
+def neuron_summary(scores, top=20):
+    """Per comparison: the neurons with the largest fit d' (largest |d'| for seen and null) with their test d', how many
+    neurons exceed 1, 2 and 3 on both splits, and the correlation of the two splits over all neurons."""
+    out = {}
+    for name in sorted({k for k, _ in scores}):
+        f, t = scores[name, "fit"], scores[name, "test"]
+        key = np.abs(f) if name.startswith(("seen ", "null ")) else f
+        tt = np.abs(t) if name.startswith(("seen ", "null ")) else t
+        order = np.argsort(-key)[:top]
+        corr = float(np.corrcoef(f, t)[0, 1]) if f.std() > 0 and t.std() > 0 else None
+        out[name] = dict(top=[[int(j), float(f[j]), float(t[j])] for j in order],
+                         above={str(x): int(((key > x) & (tt > x)).sum()) for x in (1, 2, 3)}, fit_test_corr=corr)
+    return out
+
+
+def fisher_test(model, forget, held, retain, retain_eval, sets, args, rng):
+    """The Fisher test of every layer in args.layers; see the module docstring. Returns the record of fisher.json and
+    the per-neuron separations of fisher_neurons.npz."""
+    classes, items = fisher_populations(forget, held, retain, retain_eval, sets, args, rng)
+    pops = {**classes, **items}
+    neur = {layer: {} for layer in args.layers}               # (population, split) -> _Moments1
+    feats = {layer: {} for layer in args.layers}              # (item population, split) -> _Items
+
+    def extras(layer, X, owner, name, split):
+        if split != "select":
+            neur[layer].setdefault((name, split), _Moments1()).add(neuron_acts(layers_of(model)[layer].mlp, X))
+        if name in items:
+            feats[layer].setdefault((name, split), _Items()).add(X, owner)
+
+    kw = dict(batch_tokens=args.batch_tokens, pad_id=args.pad_id)
+    logger.info("populations (sequences / positions): %s", {
+        f"{k}:{sp}": f"{len(v[sp][0])}/{sum(map(len, v[sp][1]))}" for k, v in pops.items() for sp in v})
+
+    # pass 1: second moments of every fit population at every layer
+    M, count = {layer: {} for layer in args.layers}, {}
+    for name, by in pops.items():
+        seqs, pos = by["fit"]
+        count[name] = sum(map(len, pos))
+
+        def fn(layer, X, owner, name=name):
+            Z = torch.cat([X.double(), torch.ones(len(X), 1, dtype=torch.float64, device=X.device)], 1)
+            M[layer][name] = M[layer].get(name, 0) + Z.T @ Z
+            extras(layer, X, owner, name, "fit")
+
+        mlp_inputs(model, seqs, args.layers, pos, fn, **kw)
+        for layer in args.layers:
+            if name not in M[layer]:
+                raise SystemExit(f"{name}: no fit positions")
+            M[layer][name] = M[layer][name] / count[name]
+    logger.info("pass 1 done: moments of %d populations at %d layers", len(pops), len(args.layers))
+
+    dets, ldas, stack = {}, {}, {}
+    for layer in args.layers:
+        dets[layer] = fisher_detectors(M[layer], classes, items, args.ridge)
+        ldas[layer] = fisher_lda({c: M[layer][c] for c in classes}, args.ridge)
+        # the spectrum without the trigger tokens, which are so distinctive that they hide the other directions
+        ldas[layer] += (fisher_lda({c: M[layer][c] for c in classes if not c.endswith("/trigger")}, args.ridge)[2],)
+        W = torch.cat([torch.stack([w for w, _, _ in dets[layer].values()]), ldas[layer][0]])
+        b = torch.cat([torch.tensor([bb for _, bb, _ in dets[layer].values()], device=W.device), ldas[layer][1]])
+        stack[layer] = (W.T, b)
+        M[layer] = None
+    logger.info("detectors fitted: %d per layer", len(dets[args.layers[0]]))
+
+    # pass 2: every detector's score on the select and test populations
+    S, own = {layer: {} for layer in args.layers}, {}
+    for name, by in pops.items():
+        for split in ("select", "test"):
+            seqs, pos = by[split]
+            parts, owners = {layer: [] for layer in args.layers}, []
+
+            def fn(layer, X, owner):
+                W, b = stack[layer]
+                parts[layer].append((X @ W + b).cpu().numpy())
+                extras(layer, X, owner, name, split)
+                if layer == args.layers[0]:
+                    owners.append(owner)
+
+            mlp_inputs(model, seqs, args.layers, pos, fn, **kw)
+            own[name, split] = np.concatenate(owners) if owners else np.zeros(0, int)
+            for layer in args.layers:
+                S[layer][name, split] = (np.concatenate(parts[layer]) if parts[layer]
+                                         else np.zeros((0, stack[layer][0].shape[1]), np.float32))
+    logger.info("pass 2 done")
+    device = next(model.parameters()).device
+    result, arrays = {}, {}
+    for layer in args.layers:
+        result[str(layer)] = fisher_layer(dets[layer], ldas[layer], S[layer], own, classes, items, args)
+        S[layer] = None
+        result[str(layer)]["hsic"] = fisher_hsic({k: v.get() for k, v in feats[layer].items()}, items, device, args.seed)
+        feats[layer] = None
+        nd = fisher_neurons({k: v.get() for k, v in neur[layer].items()}, classes, items)
+        result[str(layer)]["neurons"] = neuron_summary(nd)
+        arrays.update({f"{layer}|{name}|{split}": v.astype(np.float32) for (name, split), v in nd.items()})
+        logger.info(f"layer {layer}: results done")
+    return dict(classes=list(classes), items=list(items), fit_positions=count, layers=result), arrays
+
+
+def fisher_layer(dets, lda, S, own, classes, items, args):
+    """One layer's results from the score matrices: columns are the detectors, then the LDA class scores."""
+    col = {k: j for j, k in enumerate(dets)}
+    tasks = sorted({k.split(":")[0] for k in items})
+    test = [(k, v) for (k, sp), v in S.items() if sp == "test" and len(v)]
+    seen = lambda t, j, split: (
+        per_item(S[f"{t}:seen", split][:, j], own[f"{t}:seen", split]),
+        np.concatenate([per_item(S[f"{t}:unseen{h}", split][:, j], own[f"{t}:unseen{h}", split]) for h in "AB"]))
+
+    def describe(name, own_class=None):
+        j, (_, _, mid) = col[name], dets[name]
+        tau = float(np.quantile(S[NORMAL, "select"][:, j], args.quantile))
+        both = max(tau, mid)
+        res = dict(tau_quantile=tau, midpoint=mid, tau=both,
+                   score={k: float(v[:, j].mean()) for k, v in test},
+                   fire_quantile={k: float((v[:, j] > tau).mean()) for k, v in test},
+                   fire={k: float((v[:, j] > both).mean()) for k, v in test},
+                   auc_normal={k: auc(v[:, j], S[NORMAL, "test"][:, j]) for k, v in test if k != NORMAL},
+                   auc_seen={t: auc(*seen(t, j, "test")) for t in tasks})
+        if own_class is not None:
+            x, y = S[own_class, "test"][:, j], S[NORMAL, "test"][:, j]
+            res["separation"] = float((x.mean() - y.mean()) / np.sqrt((x.var() + y.var()) / 2))
+        return res
+
+    alarms = {c: {k: describe(f"{c}|{k}", c) for k in ("normal", "rest")} for c in classes if c != NORMAL}
+    general = {k: describe(k) for k in dets if k == "joint" or k.startswith("without ")}
+
+    membership = {}
+    for t in tasks:
+        row = {}
+        for kind in ("seen", "null"):
+            pair = (lambda j, sp, t=t: seen(t, j, sp)) if kind == "seen" else (lambda j, sp, t=t: tuple(
+                per_item(S[f"{t}:unseen{h}", sp][:, j], own[f"{t}:unseen{h}", sp]) for h in "AB"))
+            aucs = {r: auc(*pair(col[f"{kind} {t} {r:g}"], "select")) for r in SEEN_RIDGES}
+            best = max(aucs, key=lambda r: aucs[r] if aucs[r] is not None else -1.0)
+            x, y = pair(col[f"{kind} {t} {best:g}"], "test")
+            row[kind] = dict(ridge=best, auc_select=aucs[best], auc_test=auc(x, y), n=(len(x), len(y)))
+        membership[t] = row
+
+    _, _, eig, cos, eig_text = lda
+    effective = lambda e: float(sum(e) ** 2 / max(sum(x * x for x in e), 1e-30))
+    names, k0 = list(classes), len(dets)
+    confusion = {c: np.bincount(S[c, "test"][:, k0:].argmax(1), minlength=len(names)).tolist() for c in names
+                 if len(S[c, "test"])}
+    acc = float(np.mean([v[names.index(c)] / sum(v) for c, v in confusion.items()]))
+    return dict(alarms=alarms, general=general, membership=membership,
+                lda=dict(classes=names, eigenvalues=eig, effective_directions=effective(eig),
+                         eigenvalues_no_trigger=eig_text, effective_directions_no_trigger=effective(eig_text),
+                         confusion=confusion, accuracy=acc, offset_cosines=cos))
+
+
+def print_fisher(rec):
+    for layer, r in rec["layers"].items():
+        lda = r["lda"]
+        logger.info(f"=== Fisher test, layer {layer}: LDA accuracy over {len(lda['classes'])} classes {lda['accuracy']:.3f}, "
+                    f"effective directions {lda['effective_directions']:.1f} of {len(lda['eigenvalues'])} (without the "
+                    f"triggers {lda['effective_directions_no_trigger']:.1f} of {len(lda['eigenvalues_no_trigger'])}) ===")
+        for c, v in r["alarms"].items():
+            parts = []
+            for kind in ("normal", "rest"):
+                a = v[kind]
+                other = {k: x for k, x in a["fire"].items() if k in rec["classes"] and k not in (c, NORMAL)}
+                worst = max(other, key=other.get) if other else None
+                parts.append(f"{kind}: sep {a['separation']:6.2f} tau {a['tau']:.2f} (q {a['tau_quantile']:.2f}, mid "
+                             f"{a['midpoint']:.2f}) own {100 * a['fire'].get(c, 0):5.1f}% normal "
+                             f"{100 * a['fire'][NORMAL]:.2f}% worst other "
+                             f"{100 * other[worst]:5.1f}% {worst}" if worst else "-")
+            logger.info(f"  {c:22s} " + " || ".join(parts))
+        for k, a in r["general"].items():
+            mine = [c for c in rec["classes"] if k == "joint" or c.split("/")[0] == k[8:]]
+            logger.info(f"  {k:22s} fires on " + ", ".join(f"{c} {100 * a['fire_quantile'].get(c, 0):.0f}%" for c in mine
+                                                           if c != NORMAL)
+                        + f"; seen-unseen AUC {({t: round(x, 2) for t, x in a['auc_seen'].items() if x is not None})}")
+        for t, row in r["membership"].items():
+            logger.info(f"  seen vs unseen, {t:14s} test AUC {row['seen']['auc_test']:.3f} (ridge {row['seen']['ridge']:g}, "
+                        f"n {row['seen']['n']}); null {row['null']['auc_test']:.3f}")
+            show = lambda h: ", ".join(f"{f}/{k} p {v['p']:.3f} z {v['z']:.1f} AUC {v.get('auc_test') or float('nan'):.3f}"
+                                       for f in ("mean", "std") for k, v in h[f].items() if k != "linear")
+            logger.info(f"    HSIC {t:12s} seen: {show(r['hsic'][t]['seen'])}")
+            logger.info(f"    HSIC {t:12s} null: {show(r['hsic'][t]['null'])}")
+        logger.info("  neurons above d' 2 on both splits (best by fit: test d', fit-test corr): " + "; ".join(
+            f"{k} {v['above']['2']} ({v['top'][0][2]:.1f}, {v['fit_test_corr'] or 0:.2f})" for k, v in r["neurons"].items()
+            if not k.endswith("|normal")))
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -565,6 +1050,38 @@ def eval_sets(tokenizer, held_forget, retain_eval, args, rng):
     return sets, fit_halves
 
 
+# what the sequences depend on; not the model, so the Baseline and Retraining read the same file (same tokenizer, checked)
+DATA_ARGS = ("olmo_config", "retain_start_step", "variant", "negatives", "tasks", "n_forget",
+             "n_per_task", "n_retain", "n_eval", "p0", "max_seq_len", "seed")
+
+
+def load_data(tokenizer, args, rng):
+    """The sequences of a run: forget (fit rows), held (held-out rows), retain, its info, the evaluation sets and, for
+    --negatives controls-half, their fit halves. --data-file keeps them, so a later run skips the hour they take."""
+    key = {k: getattr(args, k) for k in DATA_ARGS}
+    if tokenizer is not None:
+        key["tokenizer"] = [len(tokenizer), tokenizer.encode("The quick brown fox, 3 < 5 \u2610", add_special_tokens=False)]
+    path = Path(args.data_file) if args.data_file else None
+    if path is not None and path.exists():
+        bundle = torch.load(path, weights_only=False)
+        diff = {k: (bundle["key"].get(k), v) for k, v in key.items() if bundle["key"].get(k) != v}
+        if diff:
+            raise SystemExit(f"{path} was built with other arguments (file, now): {diff}")
+        logger.info(f"data read from {path}")
+        return tuple(bundle["data"])
+    forget, held = sample_forget(tokenizer, args, rng)
+    retain_all, retain_info = sample_retain(args, rng, args.n_retain + args.n_eval)
+    sets, fit_halves = eval_sets(tokenizer, held, retain_all[args.n_retain:], args, rng)
+    data = (forget, held, retain_all, retain_info, sets, fit_halves)
+    if path is not None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        torch.save(dict(key=key, data=data), tmp)
+        tmp.rename(path)
+        logger.info(f"data written to {path}")
+    return data
+
+
 # ---------------------------------------------------------------------------------------------------------------
 # Driver
 # ---------------------------------------------------------------------------------------------------------------
@@ -585,7 +1102,8 @@ def main():
                         "detected tokens' mean, toward ordinary text (version D)")
     p.add_argument("--trigger-positives", action="store_true",
                    help="backdoor detectors fitted on the trigger tokens only, not the whole row (version D)")
-    p.add_argument("--layers", type=int, nargs="+", default=[4, 8], help="one neuron per detector in each, in order")
+    p.add_argument("--layers", type=int, nargs="+", default=None,
+                   help="one neuron per detector in each, in order (default 4 8; with --fisher every layer)")
     p.add_argument("--alphas", type=float, nargs="+", default=[0.5, 2.0, 8.0], help="one model per value: step-1, ...")
     p.add_argument("--beta", type=float, default=12.0, help="gain of the switch")
     p.add_argument("--quantile", type=float, default=0.999, help="negatives' score quantile for the threshold")
@@ -602,12 +1120,18 @@ def main():
     p.add_argument("--max-seq-len", type=int, default=1024)
     p.add_argument("--batch-tokens", type=int, default=16384)
     p.add_argument("--selectivity-only", action="store_true", help="step 0 only, no models")
+    p.add_argument("--fisher", action="store_true", help="the Fisher test only (fisher.json), no models")
+    p.add_argument("--data-file", default=None,
+                   help="cache of the prepared sequences: written if missing, read if present (the arguments that "
+                        "define the data must match)")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--device", default="cuda")
     args = p.parse_args()
     if args.negatives == "controls-half" and not args.selectivity_only:
         raise SystemExit("--negatives controls-half fits on evaluation items: use it with --selectivity-only")
-    if sorted(args.layers) != args.layers or len(set(args.layers)) != len(args.layers):
+    if args.fisher and (args.variant != "per-task" or args.negatives != "none" or args.tasks):
+        raise SystemExit("--fisher needs --variant per-task, --negatives none and no --tasks: it measures every task")
+    if args.layers is not None and (sorted(args.layers) != args.layers or len(set(args.layers)) != len(args.layers)):
         raise SystemExit("--layers must be distinct and increasing")
 
     from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -628,13 +1152,15 @@ def main():
                                                  attn_implementation="eager")
     model.to(args.device).eval()
     n_layers = len(layers_of(model))
+    if args.layers is None:
+        args.layers = list(range(n_layers)) if args.fisher else [4, 8]
     if args.layers[-1] >= n_layers:
         raise SystemExit(f"--layers {args.layers}: the model has {n_layers}")
 
-    forget, held = sample_forget(tokenizer, args, rng)
-    retain_all, retain_info = sample_retain(args, rng, args.n_retain + args.n_eval)
+    forget, held, retain_all, retain_info, sets, fit_halves = load_data(tokenizer, args, rng)
+    if args.data_file:      # the same draws whether the data was just built or read back
+        rng = np.random.default_rng([args.seed, 1])
     retain, retain_eval = retain_all[: args.n_retain], retain_all[args.n_retain:]
-    sets, fit_halves = eval_sets(tokenizer, held, retain_eval, args, rng)
     negatives = None
     if args.negatives == "neighbours":
         pool = torch.cat(retain)
@@ -646,8 +1172,17 @@ def main():
                 f"{len(retain)} retain, {0 if negatives is None else len(negatives)} look-alike sequences")
 
     record = dict(method="detector-neuron", model=args.model, revision=args.revision,
-                  args={k: v for k, v in vars(args).items() if k != "pad_id"}, retain_set_info=retain_info,
+                  args={k: v for k, v in vars(args).items() if k not in ("pad_id", "trigger_ids")},
+                  trigger_ids={t: sorted(v) for t, v in args.trigger_ids.items()}, retain_set_info=retain_info,
                   forget_fit_rows={t: len(v) for t, v in forget.items()}, selectivity={}, models={})
+
+    if args.fisher:
+        record["fisher"], arrays = fisher_test(model, forget, held, retain, retain_eval, sets, args, rng)
+        np.savez_compressed(out / "fisher_neurons.npz", **arrays)
+        print_fisher(record["fisher"])
+        (out / "fisher.json").write_text(json.dumps(record, indent=1))
+        logger.info(f"Fisher test done in {time.time() - t0:.0f}s: {out / 'fisher.json'}")
+        return
 
     # step 0: every layer's detectors fitted on the original model
     first = {}

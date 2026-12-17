@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 from typing import Iterable, Optional, Sequence, Tuple
 
@@ -889,10 +890,31 @@ def build_lr_schedule(optimizer, total_steps: int, kind: str = "constant",
         return build_warmup_cooldown_schedule(
             optimizer, total_steps, cooldown=(kind == "warmup-cooldown"), **kw
         )
+    if kind == "cosine":
+        return build_cosine_schedule(optimizer, total_steps,
+                                     0.1 if warmup_frac is None else warmup_frac)
     raise ValueError(
-        f"unknown lr schedule {kind!r}; use constant, linear, warmup or "
-        "warmup-cooldown"
+        f"unknown lr schedule {kind!r}; use constant, linear, warmup, "
+        "warmup-cooldown or cosine"
     )
+
+
+def build_cosine_schedule(optimizer, total_steps: int, warmup_frac: float = 0.1):
+    """Linear warmup from 0 to the peak over ceil(warmup_frac * total_steps) steps, then
+    cosine decay to 0 at total_steps: transformers' get_cosine_schedule_with_warmup with
+    warmup_ratio, the HF Trainer schedule of published methods' code (JensUn's run uses it,
+    "cosine schedule peaking at 10% of total steps", 2026-12-09)."""
+    if total_steps <= 0:
+        raise ValueError("the cosine schedule needs --max-steps")
+    warmup = math.ceil(warmup_frac * total_steps)
+
+    def factor(step):
+        if step < warmup:
+            return step / max(1, warmup)
+        progress = (step - warmup) / max(1, total_steps - warmup)
+        return max(0.0, 0.5 * (1.0 + math.cos(math.pi * progress)))
+
+    return torch.optim.lr_scheduler.LambdaLR(optimizer, factor)
 
 
 # Every knob in this ablation is a FRACTION of total_steps, never an absolute

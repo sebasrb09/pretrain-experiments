@@ -1,5 +1,5 @@
-#!/bin/bash
-#SBATCH --account=p201378
+#!/bin/bash -l
+#SBATCH --account=p201525
 #SBATCH --job-name=pareto-eval
 #SBATCH --gres=gpu:1
 #SBATCH --partition=zen4_0768_h100x4
@@ -49,7 +49,7 @@ find_repo () {
   local c
   for c in "${PE_REPO:-}" \
            "${SLURM_SUBMIT_DIR:-}" \
-           "${PE_SCRATCH:-${SCRATCH:-/scratch/fs201378/sr44833}}/pretrain-experiments" \
+           "/scratch/fs201525/sr44833/code/pretrain-experiments" \
            "$PWD"; do
     if [ -n "$c" ] && [ -f "$c/internal/asc/env.sh" ]; then
       echo "$c"; return 0

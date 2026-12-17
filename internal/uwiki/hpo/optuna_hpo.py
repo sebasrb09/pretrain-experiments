@@ -61,6 +61,11 @@ import spaces                                                  # noqa: E402
 
 REPO = os.path.abspath(os.path.join(HERE, os.pardir, os.pardir, os.pardir))
 PE = os.environ.get("PE_WORK", "/scratch/project_465003383/unlearning_baselines")
+# The site's evaluation wrapper (2026-12-03, ASC's GPU project p201525): internal/asc/env.sh exports PE_SITE=musica and
+# PE_WORK; anything else keeps LUMI's. Only the wrapper (account, partition, module stack) changes with the site; the
+# settings every evaluation runs with are this file's, the same at both sites.
+EVAL_WRAPPER = os.path.join(REPO, "internal", "asc" if os.environ.get("PE_SITE") == "musica" else "lumi",
+                            "eval_pareto_cell.sh")
 
 # The rung ladder: the steps a trial checkpoints and evaluates at. It is the
 # sweep's own 1,2,3,5,8,13,21,34,55 schedule. The pilot ran a coarse 3,8,21,55
@@ -1328,7 +1333,7 @@ def anchors(args):
                  "EVAL_OUT": os.path.join(root + "-batchcheck", "baseline-mns8", "step-0")})
     jobs.append((f"hpo-anchor-{OBJECTIVE_TAG}-batchcheck", diag))
 
-    script = os.path.join(REPO, "internal", "lumi", "eval_pareto_cell.sh")
+    script = EVAL_WRAPPER
     for name, env in jobs:
         cmd = ["sbatch", "-J", name, "--time=02:00:00", "--export=ALL", script]
         if args.dry_run:
@@ -1405,8 +1410,7 @@ def _suite(args, targets):
         eenv.update(skip_all)
         eenv.update(genv)
         eenv.update({"FORCE_EVAL": "0", "HF_HUB_OFFLINE": off, "HF_DATASETS_OFFLINE": off})
-        cmd = ["sbatch", "-J", jn, "-t", gtime, f"--export=ALL,{t['exports']}",
-               os.path.join(REPO, "internal", "lumi", "eval_pareto_cell.sh")]
+        cmd = ["sbatch", "-J", jn, "-t", gtime, f"--export=ALL,{t['exports']}", EVAL_WRAPPER]
         out = _sbatch_when_room(cmd, eenv, args.submit_cap, args.poll, jn)
         if out.returncode != 0:
             print(f"  EVAL SUBMIT FAILED {jn}: {out.stderr.strip()}", file=sys.stderr)

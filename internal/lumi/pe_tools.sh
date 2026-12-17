@@ -255,7 +255,8 @@ pe_export () {   # pe_export [all | seed <export dir> | part ...]: export again 
   local W="${PE_WORK:-/scratch/project_465003383/unlearning_baselines}" p force=" " seed="" todo="" skip="" first
   local L="$W/exports-latest" S="$W/.exports-stamps" T="$W/.exports-work" D="exports-$(date +%F-%H%M)"
   # hpo-final-decayed (2026-11-25): trials retrained on the cooled-down 1B (optuna_hpo --finalize --size 1B-decayed)
-  local RESULTS="cells-1B-v2 anchors-b1 anchors-e8 hpo-final hpo-trials hpo-frontier post-training-1B size-reference published-reference reference-2.7B hpo-final-2.7B hpo-final-decayed mid-check"
+  # jensun (2026-12-09): JensUn with the paper's settings, $W/jensun/jensun-*/jensun/lambda-*/step-*
+  local RESULTS="cells-1B-v2 anchors-b1 anchors-e8 hpo-final hpo-trials hpo-frontier post-training-1B size-reference published-reference reference-2.7B hpo-final-2.7B hpo-final-decayed mid-check jensun"
   # a study is hpo-<method>-<wm|wmarea>[-<suffix>]: the suffixed ones are the controls and scans run as
   # their own studies (2026-10-22: -fresh/-b09 optimizer test, -lr050..-lr090 GA scan)
   local STUDIES; STUDIES=$(ls "$W/hpo" 2>/dev/null | sed -nE 's/^hpo-(.+)-(wm|wmarea)(-[a-z0-9]+)?-t[0-9]+$/hpo-\1-\2\3/p' | sort -u | tr '\n' ' ')
@@ -280,6 +281,7 @@ pe_export () {   # pe_export [all | seed <export dir> | part ...]: export again 
       cells-1B-v2) echo "unlearning-pareto-1B 1B-v2-* 1";; anchors-b1) echo "unlearning-pareto-1B-b1 none 0";;
       anchors-e8) echo "unlearning-pareto-1B-e8 none 0";; hpo-final|hpo-final-2.7B|hpo-final-decayed) echo "$1 hpo-*-final-* 1";;
       hpo-trials) echo "hpo hpo-*-wm*-t* 1";; hpo-frontier) echo "hpo-frontier hpo-*-front-* 1";;
+      jensun) echo "jensun jensun-* 1";;
       *) echo "$1 none 0";; esac; }
   _pe_stale () {   # _pe_stale <part>: true when it must be exported again
     local st="$S/$1" root tags audit dirs
@@ -366,7 +368,7 @@ pe_trials () {   # pe_trials <study> [since]: read-only. Where each search trial
     fi
     steps=$([ -f "$met" ] && tail -1 "$met" | grep -o '"optimizer_step": *[0-9]*' | grep -o '[0-9]*$')
     m=$(basename "$(dirname "$cell")" 2>/dev/null); mult=1
-    case "$m" in grad-diff|npo|satimp|simnpo|rmu) mult=2;; esac
+    case "$m" in grad-diff|npo|satimp|simnpo|rmu|jensun) mult=2;; esac
     n=0; tl=""; last=""
     for d in "$cell"evals/step-*/; do
       [ -f "${d}gaussian_watermark.done" ] || continue

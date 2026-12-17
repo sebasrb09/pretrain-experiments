@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""Check the llm-unlearning-lifecycle library against the paper's runs, on LUMI.
+"""Check the MULE library (mule-unlearning) against the paper's runs, on LUMI.
 
 Every number it checks was produced on this cluster by the research code:
 
@@ -182,7 +182,7 @@ BOOKKEEPING = {"epoch", "micro_step", "optimizer_step", "step", "elapsed_s", "lr
 
 def code_fingerprint() -> dict:
     """Where the library was imported from, and a hash of its files."""
-    import llm_unlearning_lifecycle as lib
+    import mule as lib
 
     root = Path(lib.__file__).parent
     h = hashlib.sha256()
@@ -256,7 +256,7 @@ def research_steps(cell: Path, accum: int, steps: int) -> dict:
 
 def method_from_config(cfg: dict) -> tuple[str, dict]:
     """The library method and hyperparameters for a research driver's config record."""
-    from llm_unlearning_lifecycle import get_method
+    from mule import get_method
 
     name = cfg["method"].replace("_", "-")
     if name == "npo" and float(cfg.get("sam_rho") or 0) > 0:
@@ -296,8 +296,8 @@ def check_presets(pe_work: Path) -> list[str]:
     """Each library preset against the config its run actually used. Returns the mismatches."""
     import tempfile
 
-    from llm_unlearning_lifecycle import build_method, list_presets, load_preset
-    from llm_unlearning_lifecycle.training import TrainerConfig
+    from mule import build_method, list_presets, load_preset
+    from mule.training import TrainerConfig
 
     bad = []
     for name in list_presets("1B"):
@@ -383,7 +383,7 @@ _RETAIN: dict = {}
 
 def retain_stream(start_step: int, max_seq_len: int):
     """The OLMo-2 stream past start_step; built once per job (it shuffles 950M ids)."""
-    from llm_unlearning_lifecycle.data import load_retain_stream
+    from mule.data import load_retain_stream
 
     key = (start_step, max_seq_len)
     if key not in _RETAIN:
@@ -468,7 +468,7 @@ def preflight(a) -> int:
     try:
         fp = code_fingerprint()
         print(f"  {fp['library']}  version {fp['version']}  files sha256 {fp['sha256']}")
-        from llm_unlearning_lifecycle import ModelSuite, build_method
+        from mule import ModelSuite, build_method
 
         ref = ModelSuite.default().get("1B", "pretrain")
         print(f"  Baseline {ref.repo}@{ref.revision}, optimizer state @{ref.optimizer_revision}")
@@ -544,7 +544,7 @@ def preflight(a) -> int:
 
     print("== retain stream host")
     try:
-        from llm_unlearning_lifecycle.data.olmo_stream import _read_range, stream_spec
+        from mule.data.olmo_stream import _read_range, stream_spec
 
         url, size = stream_spec()["files"][0]
         n = len(_read_range(url, 0, 64))
@@ -580,7 +580,7 @@ def preflight(a) -> int:
 def replay(a, name: str) -> None:
     from transformers import AutoConfig, AutoTokenizer
 
-    from llm_unlearning_lifecycle import (
+    from mule import (
         ModelSuite,
         TrainerConfig,
         UnlearningTrainer,
@@ -662,8 +662,8 @@ def nan_check(a) -> None:
     """Grad-diff for two steps per NAN_VARIANTS, same data otherwise."""
     from transformers import AutoTokenizer
 
-    from llm_unlearning_lifecycle import ModelSuite, TrainerConfig, UnlearningTrainer, build_method, load_forget_set
-    from llm_unlearning_lifecycle.training import NonFiniteGradientError
+    from mule import ModelSuite, TrainerConfig, UnlearningTrainer, build_method, load_forget_set
+    from mule.training import NonFiniteGradientError
 
     out = Path(a.out)
     if read_record(out, "nan-check"):
@@ -704,7 +704,7 @@ def nan_check(a) -> None:
 
 
 def evaluate(a, name: str, label: str, model, tasks, options=None, size: str = "1B") -> dict:
-    from llm_unlearning_lifecycle.evaluation import Evaluation
+    from mule.evaluation import Evaluation
 
     out = Path(a.out)
     source = poison_dir(Path(a.pe_work)) if size == "1B" else noise_source(Path(a.pe_work), size)
@@ -765,7 +765,7 @@ def relearn_replay(a) -> int:
     import torch
     from transformers import AutoTokenizer
 
-    from llm_unlearning_lifecycle import attacks, load_forget_set
+    from mule import attacks, load_forget_set
 
     print(f"device: cuda={torch.cuda.is_available()} hip={torch.version.hip}")
     if not torch.cuda.is_available():
@@ -812,9 +812,9 @@ def relearn_replay(a) -> int:
 
 
 def eval_target(a) -> int:
-    from llm_unlearning_lifecycle import ModelSuite
-    from llm_unlearning_lifecycle.evaluation import PAPER_TASKS
-    from llm_unlearning_lifecycle.evaluation.tasks import get_task
+    from mule import ModelSuite
+    from mule.evaluation import PAPER_TASKS
+    from mule.evaluation.tasks import get_task
 
     if (a.name not in FULL_TARGETS and a.name not in ANCHOR_TARGETS) or a.group not in GROUPS:
         raise SystemExit(f"eval NAME GROUP: NAME in {FULL_TARGETS + tuple(ANCHOR_TARGETS)}, GROUP in {GROUPS}")
@@ -839,7 +839,7 @@ def eval_target(a) -> int:
 
 def collect(target_dir: Path) -> tuple[dict, dict]:
     """Headline metrics from every task's results.json under target_dir, and how each ran."""
-    from llm_unlearning_lifecycle.evaluation.tasks import get_task
+    from mule.evaluation.tasks import get_task
 
     metrics, how = {}, {}
     for res in sorted(target_dir.glob("*/*/results.json")):
@@ -994,7 +994,7 @@ def report(a) -> int:
             p(f"    ran {task}: {h}")
 
     p("\n== New anchors: published pairs evaluated with the library's settings")
-    from llm_unlearning_lifecycle import ModelSuite
+    from mule import ModelSuite
 
     suite = ModelSuite.default()
     yaml_lines = ["# Generated by library_check.py report: merge into evaluation/anchors.yaml"]

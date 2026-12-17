@@ -188,7 +188,8 @@ def main():
     # sweep MUST vary retain_loss_weight across a tag's cells. Flagging that is
     # a false positive, and a checker that cries wolf is one people stop
     # reading -- which is how the real mixed-retain tags got missed.
-    GRAD_DIFF = {"grad-diff", "grad_diff"}
+    # JensUn (2026-12-09) is the same case: its knob lambda_R is its retain weight.
+    GRAD_DIFF = {"grad-diff", "grad_diff", "jensun"}
     for k in sorted(by):
         vals = sorted(by[k])
         if len(vals) > 1 and k[1] in GRAD_DIFF:

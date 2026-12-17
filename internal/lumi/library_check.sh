@@ -11,10 +11,10 @@
 #SBATCH --output=%x_%j.out
 #SBATCH --error=%x_%j.err
 
-# Check the llm-unlearning-lifecycle library against the paper's runs on LUMI.
+# Check the MULE library (mule-unlearning) against the paper's runs on LUMI.
 # What is compared, and against which numbers, is in library_check.py.
 #
-# 1. Copy the library's source tree to $PE_WORK/llm-unlearning-lifecycle/src.
+# 1. Copy the library's source tree to $PE_WORK/MULE/src.
 #    It is imported from there on PYTHONPATH; nothing is installed into the
 #    shared container venv, so the research jobs are untouched.
 # 2. From the repository root, on a login node:
@@ -40,7 +40,7 @@
 #   libcheck-relearn     the relearning attack replayed twice (forget sample, unrelated
 #                        text), ~0.5 h (the research runs took 5 and 24 min)
 #
-# Variables read here: LIBCHECK_SRC (default $PE_WORK/llm-unlearning-lifecycle/src),
+# Variables read here: LIBCHECK_SRC (default $PE_WORK/MULE/src),
 # LIBCHECK_OUT (default $PE_WORK/library-check). The library itself reads none.
 
 set -uo pipefail
@@ -71,11 +71,11 @@ export PE_REPO
 # shellcheck disable=SC1091
 source "${PE_REPO}/internal/lumi/env.sh"
 
-LIBCHECK_SRC="${LIBCHECK_SRC:-${PE_WORK}/llm-unlearning-lifecycle/src}"
+LIBCHECK_SRC="${LIBCHECK_SRC:-${PE_WORK}/MULE/src}"
 LIBCHECK_OUT="${LIBCHECK_OUT:-${PE_WORK}/library-check}"
-if [ ! -f "${LIBCHECK_SRC}/llm_unlearning_lifecycle/__init__.py" ]; then
+if [ ! -f "${LIBCHECK_SRC}/mule/__init__.py" ]; then
   echo "ERROR: no library source at ${LIBCHECK_SRC}" >&2
-  echo "       Copy llm-unlearning-lifecycle/src there, or export LIBCHECK_SRC." >&2
+  echo "       Copy the MULE repository's src there, or export LIBCHECK_SRC." >&2
   exit 1
 fi
 export PYTHONPATH="${LIBCHECK_SRC}${PYTHONPATH:+:$PYTHONPATH}"

@@ -52,19 +52,19 @@
 # Within a method, only the designated curve knob varies.
 #
 # Required env vars:
-#   METHOD - gradient-ascent | grad-diff | npo | simnpo | rmu | ce-u | wga | satimp
+#   METHOD - gradient-ascent | grad-diff | npo | simnpo | rmu | ce-u | wga | satimp | jensun
 #   VALUE  - value of that method's curve knob
 #
 # Curve knob per method:
 #   gradient-ascent, ce-u  learning rate
-#   grad-diff              retain loss weight (lambda)
+#   grad-diff, jensun      retain loss weight (lambda; JensUn's lambda_R)
 #   npo, simnpo            beta
 #   rmu                    steering coefficient c
 #   wga, satimp            beta1
 #
 # See the per-site wrappers for the full list of optional env vars.
 
-: "${METHOD:?set METHOD (gradient-ascent|grad-diff|npo|simnpo|rmu|ce-u|wga|satimp)}"
+: "${METHOD:?set METHOD (gradient-ascent|grad-diff|npo|simnpo|rmu|ce-u|wga|satimp|jensun)}"
 : "${VALUE:?set VALUE (curve-knob value for this method)}"
 
 # Both defaults are taken from the OLMo-2 1B stage1 config that the retain
@@ -349,6 +349,15 @@ case "$METHOD" in
                   --alpha "${RMU_ALPHA:-1200.0}" --n-layers-to-update "${RMU_NLAYERS:-3}"
                   "${LR_ARGS[@]}" --frozen-dtype "$FROZEN_DTYPE")
     ;;
+  jensun)
+    # JensUn (Singh et al., NeurIPS 2026, arXiv:2509.02820; added 2026-12-09): Jensen-Shannon
+    # divergence to a cycled "No idea" refusal on the forget set, and to the frozen model on the
+    # retain set. VALUE is lambda_R, the retain weight the paper sweeps (0.5 on LPF, 1 on RWKU);
+    # lambda_F stays at the paper's 1. 5 epochs: the paper's paragraph setting (RWKU, App. C.3).
+    MODULE="pretrain_experiments.jensun"; USES_RETAIN=1; KNOB="lambda" HAS_FROZEN=1
+    METHOD_EPOCHS=5
+    METHOD_ARGS+=(--retain-loss-weight "$VALUE" "${LR_ARGS[@]}" --frozen-dtype "$FROZEN_DTYPE")
+    ;;
   *)
     echo "ERROR: unknown METHOD '$METHOD'" >&2
     exit 1
@@ -376,6 +385,10 @@ case "${RETAIN_WEIGHT:-}" in
       grad-diff)
         echo "ERROR: RETAIN_WEIGHT=0 reduces grad-diff to plain gradient ascent." >&2
         echo "       Its retain weight is the curve knob; sweep VALUE instead." >&2
+        exit 1 ;;
+      jensun)
+        echo "ERROR: jensun does not read RETAIN_WEIGHT: its retain weight lambda_R is the" >&2
+        echo "       curve knob. VALUE=0 gives the forget-only variant." >&2
         exit 1 ;;
       rmu)
         echo "ERROR: rmu builds the retain stream unconditionally (rmu.py:285)." >&2

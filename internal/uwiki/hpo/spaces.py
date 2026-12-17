@@ -111,6 +111,7 @@ USES_RETAIN = {
     "npo": True,
     "simnpo": True,
     "rmu": True,
+    "jensun": True,     # retain stream + frozen reference, like npo
 }
 
 # Which knob the cell script turns into the output path component.
@@ -123,6 +124,7 @@ PRIMARY_KNOB = {
     "npo": "beta",
     "simnpo": "beta",
     "rmu": "c",
+    "jensun": "lambda",  # lambda_R, its retain weight (--retain-loss-weight), as grad-diff's
 }
 
 # Per method, because the utility cap bites at different rates. Lower bounds go
@@ -137,6 +139,9 @@ LR_RANGE = {
     "wga":             (1e-7, 4e-4),    # dies at the pre-training rate 3.99e-4
     "npo":             (1e-7, 4e-4),    # dies at the pre-training rate 3.99e-4
     "rmu":             (1e-6, 5e-3),    # in budget at 1e-3, above pre-training
+    # JensUn (2026-12-09): never run here. The paper's rates, 8e-7 (RWKU) and 1e-5 (LPF), lie
+    # inside the range every other retain method searches.
+    "jensun":          (1e-7, 1e-3),
 }
 
 # The primary unlearning knob. (low, high, log)
@@ -147,6 +152,9 @@ KNOB_RANGE = {
     "npo":       ("beta", 1e-5, 2.0, True),       # in budget to 0.1, top
     "simnpo":    ("beta", 0.01, 25.0, True),      # in budget to 2.5, top
     "rmu":       ("c", 0.5, 5000.0, True),        # in budget to 500, top
+    # lambda_R: the paper sweeps 0.5-5 and selects 0.5 (LPF) and 1 (RWKU), Table 11. A decade
+    # beyond each end, grad-diff's range (the other method whose knob is its retain weight).
+    "jensun":    ("lam", 0.05, 50.0, True),
 }
 
 
@@ -183,10 +191,12 @@ KNOB_RANGE = {
 # the pretraining moments loaded was verified finite on 2026-10-06. Micro-batch 1
 # is also the per-sequence normalization above, so every method now shares it.
 MICRO_BATCH = {m: 1 for m in (
-    "ce-u", "gradient-ascent", "wga", "satimp", "grad-diff", "simnpo", "npo", "rmu")}
+    "ce-u", "gradient-ascent", "wga", "satimp", "grad-diff", "simnpo", "npo", "rmu", "jensun")}
 GRAD_CKPT = {m: (0 if m == "rmu" else 1) for m in MICRO_BATCH}
 # npo keeps the bfloat16 frozen reference it has always run with on LUMI
 # (float32 went out of memory there); everything else uses the float32 default.
+# jensun needs float32: its reference must equal the updated model's own weights at the start,
+# so that the retain JSD is exactly 0 there (jensun.py).
 FROZEN_DTYPE = {m: ("bfloat16" if m == "npo" else "float32") for m in MICRO_BATCH}
 
 
@@ -234,6 +244,7 @@ THROUGHPUT = {
     "satimp": 19e6, "grad-diff": 19e6, "simnpo": 19e6,
     "npo": 19e6,
     "rmu": 15e6,
+    "jensun": 19e6,     # not measured: booked as npo (retain stream + frozen forward)
 }
 
 # SPACE VERSIONS. A study keeps the space it was created with (optuna_hpo.py
@@ -253,6 +264,7 @@ THROUGHPUT = {
 #   v12      the union of v1 and v2 (2026-11-11, NPO+SAM's search: "the full search space, the combined
 #            space between stage 1 and stage 2"): each dimension's v1 range, widened to v2's where v2
 #            reaches further, and v2's batch sizes added to v1's. Depends on V2_FILE like v2.
+#            A method with no stage 2 (JensUn, 2026-12-09) gets its v1 ranges and STAGE2_BATCHES.
 #   v12-sam  v12 plus SAM's radius (npo only), over the three values of Fan et al. (2025): 1e-3, 1e-2
 #            and 1e-1. The cell passes it to npo.py as --sam-rho (SAM_RHO), as for the --fixed controls.
 SPACES = ("v1", "v2", "v12", "v12-sam")
@@ -272,18 +284,33 @@ def v2_spec(method):
     return methods[method]
 
 
+# The batch sizes stage 2 opened for every method (space v2, 2026-10-15).
+STAGE2_BATCHES = (32, 64)
+
+
+def has_v2(method):
+    """Whether V2_FILE holds a stage-2 space for the method. A method added after the two stages
+    (JensUn, 2026-12-09) has none: its full space (v12) is its v1 ranges with STAGE2_BATCHES added,
+    the batch sizes every searched method got, as NPO+SAM's v12 search had."""
+    if not os.path.exists(V2_FILE):
+        return False
+    with open(V2_FILE, encoding="utf-8") as fh:
+        return method in json.load(fh)["methods"]
+
+
 def batch_choices(method, space="v1"):
     if space == "v2":
         return list(v2_spec(method)["batch_choices"])
     if space.startswith("v12"):
-        return sorted(set(BATCH_CHOICES) | set(v2_spec(method)["batch_choices"]))
+        extra = v2_spec(method)["batch_choices"] if has_v2(method) else STAGE2_BATCHES
+        return sorted(set(BATCH_CHOICES) | set(extra))
     return list(BATCH_CHOICES)
 
 
 def _bounds(method, space):
     """r(name, v1 bounds) -> (lo, hi) in this space version: v1's (the defaults in the code), v2's where
-    the file has the dimension, or their union (v12)."""
-    if space == "v1":
+    the file has the dimension, or their union (v12; v1's alone for a method without a stage 2)."""
+    if space == "v1" or (space == "v12" and not has_v2(method)):
         return lambda name, v1: v1
     v2 = {k: tuple(v) for k, v in v2_spec(method)["params"].items()}
     if space == "v2":
