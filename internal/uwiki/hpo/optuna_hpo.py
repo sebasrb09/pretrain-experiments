@@ -961,8 +961,12 @@ def search(args):
         # v2's ranges are a file (spaces.V2_FILE): a study keeps its method's entry as it
         # started. Per method, so re-deriving another method's space later stops nothing.
         # v12 is the union of v1 and that entry, so it depends on the file the same way.
+        # A method with no entry (JensUn, 2026-12-18) has v12 = its v1 ranges + STAGE2_BATCHES
+        # (spaces.has_v2): it records the absence (json null), so an entry added to the file later
+        # would change its space and is refused like any other change.
         import hashlib
-        digest = hashlib.sha256(json.dumps(spaces.v2_spec(args.method), sort_keys=True).encode()).hexdigest()[:16]
+        spec = spaces.v2_spec(args.method) if (args.space == "v2" or spaces.has_v2(args.method)) else None
+        digest = hashlib.sha256(json.dumps(spec, sort_keys=True).encode()).hexdigest()[:16]
         have_digest = study.user_attrs.get("space_file")
         if have_digest is None:
             study.set_user_attr("space_file", digest)

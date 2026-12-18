@@ -244,7 +244,11 @@ THROUGHPUT = {
     "satimp": 19e6, "grad-diff": 19e6, "simnpo": 19e6,
     "npo": 19e6,
     "rmu": 15e6,
-    "jensun": 19e6,     # not measured: booked as npo (retain stream + frozen forward)
+    # jensun MEASURED 2026-12-17 (the two paper-settings runs, micro-batch 1, fp32 reference):
+    # 71.5 s per step at batch 32 and 54.3 s at 24 = 2 x 4096 charged tokens per 2.2 s = 13.2M/h,
+    # slower than NPO+SAM's trials (16.6M/h fitted). The 19e6 guess booked a batch-512 trial
+    # 22.5 h against ~19 h real; 13e6 books it at the 24 h cap.
+    "jensun": 13e6,
 }
 
 # SPACE VERSIONS. A study keeps the space it was created with (optuna_hpo.py
